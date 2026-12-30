@@ -45,9 +45,11 @@ Ce programme est un logiciel libre, distribué sous licence GNU GPL version 3
 
 import argparse
 import asyncio
+import configparser
 import copy
 import datetime
 import json
+import math
 import os
 import queue
 import re
@@ -57,6 +59,10 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import unicodedata
+import urllib.parse
+import urllib.request
+import webbrowser
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -78,7 +84,9 @@ TX_MAX = 60.0                   # durée maximale d'une émission (s), sécurit�
 C_FOND, C_PANNEAU, C_FOND_TEXTE = "#0A0D12", "#11151C", "#06080B"
 C_BORD, C_TEXTE, C_GRIS = "#2A2418", "#E6E1D6", "#7D8590"
 C_AMBRE, C_AMBRE_SOMBRE, C_CYAN = "#FFAA00", "#3A2A08", "#66FCF1"
+C_BOUTON, C_SURVOL = "#232B38", "#33405A"     # touches F1 à F12
 C_ROUGE, C_ROUGE_SOMBRE, C_ROUGE_CLAIR = "#E24B4A", "#3A1414", "#F09595"
+TAILLE, TAILLE_MIN = (1200, 940), (950, 895)     # fenêtre, en pixels
 H_CASCADE = 120                 # hauteur de la cascade (pixels = lignes d'historique)
 
 
@@ -130,6 +138,7 @@ CONFIG_DEFAUT = {
     "echange": "599 14 14", "rst": "599", "mode": "contest",
     "journal": "~/emile-rtty.adi",
     "cty": "",
+    "qrz": "",          # .ini où lire QRZ_User et QRZ_Pass ; vide = pas de fiche QRZ
     "macros": MACROS_DEFAUT,
     # En-tête Cabrillo, mémorisé d'un concours à l'autre
     "cabrillo": {
@@ -637,6 +646,168 @@ def charger_cty(chemin_config):
 
 
 # ---------------------------------------------------------------------------
+# Fiche QRZ.com du correspondant, par le service XML (abonnement QRZ nécessaire)
+# ---------------------------------------------------------------------------
+
+URL_QRZ = "https://xmldata.qrz.com/xml/current/"
+ATTENTE_QRZ = 8                 # s, réponse du serveur
+
+
+class ErreurQRZ(Exception):
+    """Le message de l'exception est affiché tel quel dans la fenêtre."""
+
+
+def lire_identifiants(chemin):
+    """(utilisateur, mot de passe) d'un fichier .ini : [API], QRZ_User et QRZ_Pass."""
+    ini = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(Path(chemin).expanduser(), encoding="utf-8") as f:
+            ini.read_file(f)
+    except (OSError, ValueError, configparser.Error):
+        raise ErreurQRZ("fichier d'identifiants illisible") from None
+    nom = ini.get("API", "QRZ_User", fallback="").strip()
+    passe = ini.get("API", "QRZ_Pass", fallback="").strip()
+    if not nom or not passe:
+        raise ErreurQRZ("identifiants absents du fichier")
+    return nom, passe
+
+
+def distance_cap(a, b):
+    """(km, degrés) de a vers b, positions (lat, lon), par le chemin le plus court."""
+    la1, lo1, la2, lo2 = map(math.radians, (*a, *b))
+    d = lo2 - lo1
+    h = (math.sin((la2 - la1) / 2) ** 2
+         + math.cos(la1) * math.cos(la2) * math.sin(d / 2) ** 2)
+    cap = math.atan2(math.sin(d) * math.cos(la2),
+                     math.cos(la1) * math.sin(la2) - math.sin(la1) * math.cos(la2) * math.cos(d))
+    return round(2 * 6371 * math.asin(min(1.0, math.sqrt(h)))), round(math.degrees(cap)) % 360
+
+
+def lignes_fiche(fiche):
+    """Texte court de la fiche, pour la fenêtre."""
+    if fiche["ailleurs"]:       # portable, mobile... : la position du domicile tromperait
+        position = f"fiche de {fiche['call']}, en déplacement"
+    else:
+        position = " · ".join(x for x in (
+            fiche["locator"], "" if fiche["km"] is None else f"{fiche['km']} km · {fiche['cap']}°")
+            if x)
+    return "\n".join(x for x in (
+        " · ".join(x for x in (fiche["prenom"], fiche["ville"]) if x), position,
+        " · ".join(fiche["qsl"])) if x)
+
+
+class ServiceQRZ(threading.Thread):
+    """Recherches en arrière-plan. Dépose ("qrz", (indicatif, fiche ou None, erreur))."""
+
+    def __init__(self, sortie):
+        super().__init__(daemon=True)
+        self.sortie, self.q = sortie, queue.Queue()
+        self.cle, self.refuses = "", None       # session QRZ ; identifiants déjà refusés
+        self.connues = {}                       # indicatif -> données QRZ, ou None
+
+    def demander(self, call, moi, chemin):
+        self.q.put((call, moi, chemin))
+
+    def run(self):
+        while True:
+            demande = self.q.get()
+            while not self.q.empty():           # seule la dernière demande compte
+                demande = self.q.get()
+            try:
+                res = self.chercher(*demande), ""
+            except ErreurQRZ as e:
+                res = None, str(e)
+            except Exception as e:              # le service doit survivre à une réponse imprévue
+                res = None, f"réponse imprévue ({type(e).__name__})"
+            self.sortie.put(("qrz", (demande[0], *res)))
+
+    def chercher(self, call, moi, chemin):
+        """Fiche de call (dict), ou None. moi : mon indicatif, pour la distance et le cap."""
+        d = self._donnees(call, chemin)
+        if d is None and "/" in call:           # M/ON5AM/P : fiche de ON5AM
+            base = max(call.split("/"), key=len)
+            d = self._donnees(base, chemin)
+        if d is None:
+            return None
+        trouve = d.get("call", call).upper()
+        ville = ", ".join(x for x in (d.get("addr2", ""), d.get("state", "")) if x)
+        fiche = {"call": trouve, "ailleurs": "/" in call and trouve != call,
+                 "prenom": d.get("fname") or d.get("name", ""), "ville": ville,
+                 "locator": d.get("grid", "").upper(), "km": None, "cap": None,
+                 "qsl": [nom for cle, nom in (("lotw", "LoTW"), ("eqsl", "eQSL"),
+                                              ("mqsl", "QSL papier")) if d.get(cle) == "1"]}
+        ici, la = self._position(self._ma_fiche(moi, chemin)), self._position(d)
+        if ici and la:
+            fiche["km"], fiche["cap"] = distance_cap(ici, la)
+        return fiche
+
+    def _ma_fiche(self, moi, chemin):
+        try:
+            return self._donnees(moi, chemin) if moi else None
+        except ErreurQRZ:                       # sans elle, il ne manque que la distance
+            return None
+
+    @staticmethod
+    def _position(d):
+        """(lat, lon), ou None si QRZ ne connaît que le pays."""
+        try:
+            if d and d.get("geoloc") not in ("dxcc", "none"):
+                return float(d["lat"]), float(d["lon"])
+        except (KeyError, ValueError):
+            pass
+        return None
+
+    def _donnees(self, call, chemin):
+        if call in self.connues:
+            return self.connues[call]
+        neuve = not self.cle
+        if neuve:
+            self._ouvrir(chemin)
+        fiche, session = self._appel(s=self.cle, callsign=call)
+        erreur = session.get("Error", "")
+        if not fiche and erreur and "not found" not in erreur.lower() and not neuve:
+            self._ouvrir(chemin)                # session expirée : une seule nouvelle tentative
+            fiche, session = self._appel(s=self.cle, callsign=call)
+            erreur = session.get("Error", "")
+        if not fiche and "not found" not in erreur.lower():
+            self.cle = ""
+            raise ErreurQRZ(erreur[:60] or "réponse vide")
+        self.connues[call] = fiche or None
+        return self.connues[call]
+
+    def _ouvrir(self, chemin):
+        self.cle = ""
+        identifiants = lire_identifiants(chemin)
+        if identifiants == self.refuses:        # ne pas insister : QRZ bloquerait le compte
+            raise ErreurQRZ("identifiants refusés")
+        _, session = self._appel(username=identifiants[0], password=identifiants[1],
+                                 agent="Emile-RTTY")
+        self.cle = session.get("Key", "")
+        if not self.cle:
+            erreur = session.get("Error", "")
+            if "incorrect" in erreur.lower():
+                self.refuses = identifiants
+                raise ErreurQRZ("identifiants refusés")
+            raise ErreurQRZ(erreur[:60] or "connexion impossible")
+
+    @staticmethod
+    def _appel(**champs):
+        """(fiche, session) ; envoi par POST, le mot de passe n'est donc pas dans l'adresse."""
+        try:
+            with urllib.request.urlopen(URL_QRZ, urllib.parse.urlencode(champs).encode(),
+                                        timeout=ATTENTE_QRZ) as r:
+                racine = ET.fromstring(r.read(1_000_000))
+        except (OSError, ET.ParseError):
+            raise ErreurQRZ("service injoignable") from None
+        res = {"Callsign": {}, "Session": {}}
+        for partie in racine:
+            nom = partie.tag.rpartition("}")[2]
+            if nom in res:
+                res[nom] = {e.tag.rpartition("}")[2]: (e.text or "").strip() for e in partie}
+        return res["Callsign"], res["Session"]
+
+
+# ---------------------------------------------------------------------------
 # Journal ADIF
 # ---------------------------------------------------------------------------
 
@@ -947,6 +1118,10 @@ class Application:
             self.cfg["echange"] = args.echange.upper()
         self.journal = Journal(self.cfg["journal"])
         self.vfo_hz = 0
+        self.qrz = ServiceQRZ(self.q)
+        self.qrz.start()
+        self.fiche = None               # fiche QRZ affichée
+        self.qrz_call, self.qrz_prevue = "", None
         self.cty = charger_cty(self.cfg.get("cty"))
         self.recu_auto = ""             # dernière zone préremplie (écrasable tant qu'intacte)
         self.mults = set()              # (bande, "P", préfixe pays) et (bande, "Z", zone) déjà faits
@@ -972,10 +1147,12 @@ class Application:
         """Polices du système (lisibles partout, rien à installer)."""
         mono = tkfont.nametofont("TkFixedFont").actual("family")
         sans = tkfont.nametofont("TkDefaultFont").actual("family")
-        self.f_mono, self.f_mono_p = (mono, 11), (mono, 9)
+        self.f_mono, self.f_mono_p = (mono, 12), (mono, 10)
         self.f_freq, self.f_indic, self.f_texte = (mono, 20), (mono, 22), (mono, 13)
-        self.f_sans, self.f_sans_p = (sans, 10), (sans, 9)
-        self.f_titre, self.f_badge = (sans, 15, "bold"), (sans, 11, "bold")
+        self.f_sans, self.f_sans_p = (sans, 10), (sans, 10)
+        self.f_titre, self.f_badge = (sans, 18, "bold"), (sans, 11, "bold")
+        self.f_touche = (sans, 13)
+        self.f_section, self.f_lib, self.f_info = (sans, 12, "bold"), (sans, 12), (mono, 11)
 
     def _style_ttk(self):
         """Thème sombre pour les fenêtres secondaires (édition de macro, Cabrillo)."""
@@ -1057,6 +1234,7 @@ class Application:
         corps.pack(fill="both", expand=True, padx=10)
         droite = tk.Frame(corps, bg=C_FOND, width=230)
         droite.pack(side="right", fill="y", padx=(10, 0))
+        tk.Frame(droite, bg=C_FOND, width=320).pack()       # largeur minimale de la colonne
         gauche = tk.Frame(corps, bg=C_FOND)
         gauche.pack(side="left", fill="both", expand=True)
         self._construire_cascade(gauche)
@@ -1147,18 +1325,22 @@ class Application:
         carte.pack(fill="x")
         dedans = tk.Frame(carte, bg=C_PANNEAU)
         dedans.pack(fill="x", padx=10, pady=8)
-        self._etiquette(dedans, "QSO en cours", police=self.f_sans_p, fond=C_PANNEAU
+        self._etiquette(dedans, "QSO en cours", police=self.f_section, fond=C_PANNEAU
                         ).pack(anchor="w")
         # Le grand indicatif EST la case « Correspondant » : on tape directement dedans
         self.e_dx = tk.Entry(dedans, textvariable=self.v_dx, width=11, font=self.f_indic,
                              bg=C_PANNEAU, fg=C_TEXTE, insertbackground=C_AMBRE, relief="flat",
                              highlightthickness=0, selectbackground=C_AMBRE_SOMBRE)
         self.e_dx.pack(anchor="w", fill="x")
+        self.b_croix = self._etiquette(self.e_dx, "✕", C_GRIS, self.f_section, C_PANNEAU,
+                                       cursor="hand2", padx=6)
+        self.b_croix.place(relx=1.0, rely=0.5, anchor="e")
+        self.b_croix.bind("<Button-1>", lambda ev: self._vider_dx())
         tk.Frame(dedans, bg=C_BORD, height=1).pack(fill="x", pady=(0, 4))
-        self.l_pays = self._etiquette(dedans, "", C_CYAN, fond=C_PANNEAU, anchor="w",
-                                      justify="left", wraplength=200)
+        self.l_pays = self._etiquette(dedans, "", C_CYAN, self.f_lib, C_PANNEAU, anchor="w",
+                                      justify="left", wraplength=275)
         self.l_pays.pack(fill="x")
-        self.l_zone = self._etiquette(dedans, "", fond=C_PANNEAU, police=self.f_mono_p,
+        self.l_zone = self._etiquette(dedans, "", fond=C_PANNEAU, police=self.f_info,
                                       anchor="w")
         self.l_zone.pack(fill="x")
         badges = tk.Frame(dedans, bg=C_PANNEAU)
@@ -1167,23 +1349,28 @@ class Application:
         self.l_doublon.pack(side="left")
         self.l_mult = tk.Label(badges, text="", bg=C_PANNEAU, font=self.f_mono_p)
         self.l_mult.pack(side="left", padx=(4, 0))
-        self.v_dx.trace_add("write", lambda *_: self._maj_doublon())
+        # Hauteur fixe : les commandes du dessous ne bougent pas quand la fiche arrive
+        self.l_qrz = self._etiquette(dedans, "", C_TEXTE, self.f_info, C_PANNEAU, anchor="nw",
+                                     justify="left", wraplength=290, height=5)
+        self.l_qrz.pack(fill="x", pady=(4, 0))
+        self.v_dx.trace_add("write", lambda *_: (self._maj_doublon(), self._prevoir_fiche()))
+        self.e_dx.bind("<Button-3>", lambda ev: self._page_qrz())
 
         carte = self._carte(parent)
         carte.pack(fill="x", pady=(8, 0))
         g = tk.Frame(carte, bg=C_PANNEAU)
         g.pack(fill="x", padx=10, pady=8)
-        self._etiquette(g, "reçu", fond=C_PANNEAU).grid(row=0, column=0, sticky="w")
+        self._etiquette(g, "reçu", police=self.f_lib, fond=C_PANNEAU).grid(row=0, column=0, sticky="w")
         self._saisie(g, self.v_recu, 12).grid(row=0, column=1, sticky="we", pady=2)
-        self.l_envoye = self._etiquette(g, "envoyé", fond=C_PANNEAU)
+        self.l_envoye = self._etiquette(g, "envoyé", police=self.f_lib, fond=C_PANNEAU)
         self.l_envoye.grid(row=1, column=0, sticky="w", padx=(0, 8))
         self.e_envoye = self._saisie(g, None, 12)
         self.e_envoye.grid(row=1, column=1, sticky="we", pady=2)
-        self._etiquette(g, "journal", fond=C_PANNEAU).grid(row=2, column=0, sticky="w")
-        self.l_journal = self._etiquette(g, "", C_AMBRE, self.f_mono_p, fond=C_PANNEAU,
+        self._etiquette(g, "journal", police=self.f_lib, fond=C_PANNEAU).grid(row=2, column=0, sticky="w")
+        self.l_journal = self._etiquette(g, "", C_AMBRE, self.f_info, fond=C_PANNEAU,
                                          anchor="w")
         self.l_journal.grid(row=2, column=1, sticky="we", pady=2)
-        self._etiquette(g, "QSO", fond=C_PANNEAU).grid(row=3, column=0, sticky="w")
+        self._etiquette(g, "QSO", police=self.f_lib, fond=C_PANNEAU).grid(row=3, column=0, sticky="w")
         self.l_nb_qso = self._etiquette(g, "0", C_TEXTE, self.f_mono, fond=C_PANNEAU,
                                         anchor="w")
         self.l_nb_qso.grid(row=3, column=1, sticky="we")
@@ -1209,9 +1396,10 @@ class Application:
                                           ("CTY…", self._choisir_cty),
                                           ("Station…", self._reglages_station),
                                           ("Effacer", lambda: self.texte.delete("1.0", "end")))):
-            self._bouton(outils, texte, cmd).grid(row=i // 2, column=i % 2, sticky="we",
-                                                  columnspan=2 if i == 4 else 1,
-                                                  padx=(0 if i % 2 == 0 else 4, 0), pady=2)
+            b = self._bouton(outils, texte, cmd)
+            b.grid(row=i // 2, column=i % 2, sticky="we", columnspan=2 if i == 4 else 1,
+                   padx=(0 if i % 2 == 0 else 4, 0), pady=2)
+        self.b_effacer = b
         outils.columnconfigure((0, 1), weight=1, uniform="o")
 
     def _construire_bas(self):
@@ -1276,6 +1464,13 @@ class Application:
         self._dessiner_macros()
         self._maj_doublon()
 
+    @staticmethod
+    def _aspect(tuile, relief="raised", fond=C_BOUTON):
+        """Tuile de macro au repos, survolée ou enfoncée."""
+        tuile.config(relief=relief, bg=fond)
+        for w in tuile.winfo_children():
+            w.config(bg=fond)
+
     def _dessiner_macros(self):
         """Tuiles de macros : une ligne par groupe (RUN, S&P), la touche Fn en ambre."""
         for w in self.cadre_macros.winfo_children():
@@ -1292,20 +1487,22 @@ class Application:
                             ).grid(row=ligne, column=0, sticky="w")
             for col, i in enumerate(indices):
                 m = self._macros()[i]
-                tuile = tk.Frame(self.cadre_macros, bg=C_PANNEAU, highlightthickness=1,
-                                 highlightbackground=C_BORD, cursor="hand2")
+                tuile = tk.Frame(self.cadre_macros, bg=C_BOUTON, bd=2, relief="raised",
+                                 cursor="hand2")
                 tuile.grid(row=ligne, column=col + 1, sticky="we", padx=2, pady=2)
-                t = tk.Label(tuile, text=f"F{i + 1}" if i < 12 else "", bg=C_PANNEAU,
-                             fg=C_AMBRE, font=self.f_mono_p, anchor="w")
+                t = tk.Label(tuile, text=f"F{i + 1}" if i < 12 else "", bg=C_BOUTON,
+                             fg=C_AMBRE, font=self.f_mono, anchor="w")
                 t.pack(fill="x", padx=6, pady=(3, 0))
-                n = tk.Label(tuile, text=m["nom"], bg=C_PANNEAU, fg=C_TEXTE, font=self.f_sans,
+                n = tk.Label(tuile, text=m["nom"], bg=C_BOUTON, fg=C_TEXTE, font=self.f_touche,
                              anchor="w")
                 n.pack(fill="x", padx=6, pady=(0, 3))
                 for w in (tuile, t, n):
-                    w.bind("<Button-1>", lambda ev, i=i: self._executer(i))
+                    w.bind("<Button-1>", lambda ev, f=tuile, i=i: (
+                        self._aspect(f, "sunken", C_SURVOL), self._executer(i)))
+                    w.bind("<ButtonRelease-1>", lambda ev, f=tuile: self._aspect(f))
                     w.bind("<Button-3>", lambda ev, i=i: self._editer_macro(i))
-                    w.bind("<Enter>", lambda ev, f=tuile: f.config(highlightbackground=C_AMBRE))
-                    w.bind("<Leave>", lambda ev, f=tuile: f.config(highlightbackground=C_BORD))
+                    w.bind("<Enter>", lambda ev, f=tuile: self._aspect(f, fond=C_SURVOL))
+                    w.bind("<Leave>", lambda ev, f=tuile: self._aspect(f))
                 self.boutons_macros.append(n)
         for col in range(1, 13):
             self.cadre_macros.columnconfigure(col, weight=1 if col <= nb_col else 0,
@@ -1380,13 +1577,14 @@ class Application:
         f.transient(self.r)
         f.configure(bg=C_FOND)
         champs = [("indicatif", "Indicatif", "ON4XYZ"), ("nom", "Prénom", "JEAN"),
-                  ("qth", "QTH", "NAMUR"), ("echange", "Échange contest", "599 14 14")]
+                  ("qth", "QTH", "NAMUR"), ("echange", "Échange contest", "599 14 14"),
+                  ("qrz", "Fiches QRZ : fichier .ini", "config.ini, vide = non")]
         vars_ = {}
         for ligne, (cle, lib, exemple) in enumerate(champs):
             ttk.Label(f, text=lib).grid(row=ligne, column=0, sticky="w", padx=8, pady=3)
             valeur = self.v_ech.get() if cle == "echange" else self.cfg.get(cle, "")
             v = vars_[cle] = tk.StringVar(value="" if valeur == "N0CALL" else valeur)
-            ttk.Entry(f, textvariable=v, width=24).grid(row=ligne, column=1, padx=8, pady=3)
+            ttk.Entry(f, textvariable=v, width=36).grid(row=ligne, column=1, padx=8, pady=3)
             ttk.Label(f, text=f"ex. {exemple}", foreground=C_GRIS).grid(row=ligne, column=2,
                                                                        sticky="w", padx=(0, 8))
         ttk.Label(f, text="CQ WW RTTY : RST + zone CQ (+ État/province pour W/VE)",
@@ -1400,7 +1598,14 @@ class Application:
             if not RE_INDICATIF.fullmatch(indic):
                 l_err.config(text="Indique un indicatif valide.")
                 return
-            self.cfg.update(indicatif=indic, nom=vars_["nom"].get().strip().upper(),
+            qrz = vars_["qrz"].get().strip()
+            try:
+                if qrz:
+                    lire_identifiants(qrz)
+            except ErreurQRZ as e:
+                l_err.config(text=f"Fiches QRZ : {e}")
+                return
+            self.cfg.update(indicatif=indic, qrz=qrz, nom=vars_["nom"].get().strip().upper(),
                             qth=vars_["qth"].get().strip().upper())
             self.v_ech.set(vars_["echange"].get().strip().upper())
             sauver_config(self._cfg_a_jour())
@@ -1603,6 +1808,37 @@ class Application:
             self.recu_auto = f"599 {info['cq']:02d}"
             self.v_recu.set(self.recu_auto)
 
+    # --- fiche QRZ -------------------------------------------------------------------
+    def _prevoir_fiche(self):
+        """L'indicatif a changé : oublie la fiche, en demande une quand la frappe s'arrête."""
+        call = self.v_dx.get().strip().upper()
+        if call == self.qrz_call:
+            return
+        self.qrz_call, self.fiche = call, None
+        self.l_qrz.config(text="")
+        if self.qrz_prevue:
+            self.r.after_cancel(self.qrz_prevue)
+            self.qrz_prevue = None
+        # Un indicatif complet a au moins une lettre après son chiffre
+        if self.cfg["qrz"] and RE_INDICATIF.fullmatch(call) and re.search(r"\d[A-Z]", call):
+            self.qrz_prevue = self.r.after(800, self._demander_fiche, call)
+
+    def _demander_fiche(self, call):
+        self.qrz_prevue = None
+        self.qrz.demander(call, self.cfg["indicatif"], self.cfg["qrz"])
+
+    def _recevoir_fiche(self, call, fiche, erreur):
+        if call != self.qrz_call:           # l'opérateur est déjà passé à une autre station
+            return
+        self.fiche = fiche
+        self.l_qrz.config(text=lignes_fiche(fiche) if fiche else
+                          f"QRZ : {erreur or 'pas de fiche'}", fg=C_TEXTE if fiche else C_GRIS)
+
+    def _page_qrz(self):
+        call = self.v_dx.get().strip().upper()
+        if call:
+            webbrowser.open("https://www.qrz.com/db/" + urllib.parse.quote(call))
+
     def _loguer(self):
         call = self.v_dx.get().strip().upper()
         if not call:
@@ -1635,6 +1871,11 @@ class Application:
         zone = self._zone({"SRX_STRING": srx}, info) if (srx or info) else None
         if zone:
             champs["CQZ"] = str(zone)
+        if self.fiche:
+            champs["NAME"] = ascii_seul(self.fiche["prenom"])
+            if not self.fiche["ailleurs"]:
+                champs.update(QTH=ascii_seul(self.fiche["ville"]),
+                              GRIDSQUARE=self.fiche["locator"])
         try:
             self.journal.ajouter(champs)
         except OSError as e:
@@ -1654,6 +1895,10 @@ class Application:
             self.mults.add((champs["BAND"], "P", info["pfx"]))
         if zone:
             self.mults.add((champs["BAND"], "Z", zone))
+        self._vider_dx()
+
+    def _vider_dx(self):
+        """Après un Log, ou par la croix : prêt pour la station suivante."""
         self.v_recu.set("")
         self.recu_auto = ""
         self.v_dx.set("")
@@ -1859,6 +2104,8 @@ class Application:
                     self._maj_tons()
                     self.mode = m[1].upper()
                     self._maj_freq()
+                elif m[0] == "qrz":
+                    self._recevoir_fiche(*m[1])
                 elif m[0] == "tx":
                     self._etat_tx(m[1])
                 elif m[0] == "deconnecte":
@@ -1964,8 +2211,8 @@ def main():
     icone = Path(__file__).resolve().parent / "docs" / "emile-rtty-icone.png"
     if icone.is_file():
         racine.iconphoto(True, tk.PhotoImage(file=str(icone)))
-    racine.geometry("960x820")
-    racine.minsize(820, 700)
+    racine.geometry(f"{TAILLE[0]}x{TAILLE[1]}")
+    racine.minsize(*TAILLE_MIN)
     Application(racine, args)
     racine.mainloop()
 

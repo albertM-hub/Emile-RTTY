@@ -81,6 +81,8 @@ Pour vos premiers essais en émission : faible puissance, charge fictive ou ante
 | F1 … F12 | Macros du jeu actif (Contest ou QSO) |
 | Clic droit sur une macro | Modifier son nom et son texte |
 | Double-clic sur un indicatif reçu | Le placer dans « QSO en cours » |
+| ✕ dans la case de l'indicatif | Effacer le correspondant, sans rien enregistrer |
+| Clic droit sur l'indicatif du correspondant | Ouvrir sa page QRZ.com |
 | Ctrl+L | Enregistrer le QSO dans le journal |
 | Échap | Arrêter l'émission |
 
@@ -89,6 +91,16 @@ Pour vos premiers essais en émission : faible puissance, charge fictive ou ante
 **Concours** : le bouton **Cabrillo…** produit le fichier `.log` à envoyer à l'organisateur, à partir du journal ouvert. Pensez aux délais : 5 jours après la fin pour les concours CQ.
 
 La zone reçue préremplie depuis le cty.dat ne remplace pas ce que vous avez réellement copié. Corrigez-la avant d'enregistrer si la station envoie autre chose.
+
+**Fiches QRZ** : avec un abonnement QRZ.com, Emile-RTTY affiche le prénom, la ville, le locator, la distance, le cap et les QSL acceptées du correspondant, puis les ajoute à l'ADIF (sans ville ni locator pour une station en déplacement). Dans **Station…**, indiquez le fichier `.ini` où lire vos identifiants : le `config.ini` de Station Master, ou un fichier à vous (`chmod 600`) :
+
+```ini
+[API]
+QRZ_User = ON4XYZ
+QRZ_Pass = votre mot de passe
+```
+
+Emile-RTTY ne recopie pas le mot de passe et l'envoie seulement à QRZ.com, en HTTPS. Champ vide : aucune demande n'est faite.
 
 ## Fichiers
 
