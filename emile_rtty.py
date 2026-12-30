@@ -593,11 +593,12 @@ class CTY:
         Retourne None pour un maritime mobile (/MM : pas de pays).
         """
         parties = [p for p in call.split("/") if p]
-        if "MM" in parties:
-            return None
-        parties = [p for p in parties if p not in SUFFIXES_NEUTRES]
         if not parties:
             return call
+        if "MM" in parties[1:]:
+            return None
+        # En tête, « M » ou « R » est un préfixe de pays : M/ON5AM est en Angleterre
+        parties = parties[:1] + [p for p in parties[1:] if p not in SUFFIXES_NEUTRES]
         if len(parties) == 1:
             return parties[0]
         a, b = parties[0], parties[-1]
@@ -648,7 +649,11 @@ class Journal:
 
     BANDES = [(1.8, 2.0, "160M"), (3.5, 4.0, "80M"), (5.3, 5.45, "60M"), (7.0, 7.3, "40M"),
               (10.1, 10.15, "30M"), (14.0, 14.35, "20M"), (18.068, 18.168, "17M"),
-              (21.0, 21.45, "15M"), (24.89, 24.99, "12M"), (28.0, 29.7, "10M"), (50.0, 54.0, "6M")]
+              (21.0, 21.45, "15M"), (24.89, 24.99, "12M"), (28.0, 29.7, "10M"), (50.0, 54.0, "6M"),
+              (70.0, 71.0, "4M"), (144.0, 148.0, "2M"), (420.0, 450.0, "70CM"),
+              (1240.0, 1300.0, "23CM")]
+    # Au-dessus de 30 MHz, Cabrillo attend le nom de la bande et non des kHz
+    CABRILLO_VHF = {"6M": "50", "4M": "70", "2M": "144", "70CM": "432", "23CM": "1.2G"}
 
     def __init__(self, chemin):
         self.chemin = Path(chemin).expanduser()
@@ -738,13 +743,14 @@ def ecrire_cabrillo(chemin, qsos, entete, indicatif):
             khz = int(round(float(q["FREQ"]) * 1000))
         except ValueError:
             khz = debut_bande.get(q["BAND"], 0)   # à défaut de fréquence : début de bande
+        freq = Journal.CABRILLO_VHF.get(q["BAND"] or Journal.bande(khz * 1000), khz)
         d, t = q["QSO_DATE"], q["TIME_ON"]
         ech_rec = q["SRX_STRING"]
         if not ech_rec:
             incomplets += 1
         elif cqww and len(ech_rec.split()) == 1:
             ech_rec += " DX"
-        lignes.append(f"QSO: {khz:>5} RY {d[:4]}-{d[4:6]}-{d[6:8]} {t[:4]} "
+        lignes.append(f"QSO: {freq:>5} RY {d[:4]}-{d[4:6]}-{d[6:8]} {t[:4]} "
                       f"{indicatif:<13} {rst_env or '599':<3} {ech_env:<6} "
                       f"{q['CALL']:<13} {q['RST_RCVD'] or '599':<3} {ech_rec}")
     ent = ["START-OF-LOG: 3.0", f"CONTEST: {entete['CONTEST']}", f"CALLSIGN: {indicatif}",
@@ -1252,7 +1258,8 @@ class Application:
         for n in range(1, 13):
             self.r.bind(f"<F{n}>", lambda ev, n=n: self._touche(n))
         self.r.bind("<Escape>", lambda ev: self._stop_tx())
-        self.r.bind("<Control-l>", lambda ev: self._loguer())
+        for touche in ("l", "L"):                   # « L » : Verr. Maj active
+            self.r.bind(f"<Control-{touche}>", lambda ev: self._loguer())
 
     # --- macros ----------------------------------------------------------------------
     def _macros(self):
